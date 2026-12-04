@@ -1,0 +1,13 @@
+id = "agent-station.horch"
+name = "horch"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+description = "Lead/worker orchestration for coding agents: task files, mailboxes, wake-ups, sub-leads"
+platforms = ["macos", "linux"]
+
+[[build]]
+command = ["sh", "scripts/install.sh"]
+
+[[events]]
+on = "pane.agent_status_changed"
+command = ["bin/horch", "_hook"]

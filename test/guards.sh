@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Guard tests for horch. Runs in an isolated HORCH_STATE without herdr or agents.
+set -u
+HORCH=${HORCH:-"$(cd "$(dirname "$0")/.." && pwd)/target/release/horch"}
+export HORCH_STATE=$(mktemp -d) HERDR_PANE_ID=test:p1
+fail=0
+ok() { echo "PASS $1"; }
+ng() { echo "FAIL $1"; fail=1; }
+# Task files are pretty-printed JSON with top-level fields indented by two spaces.
+status() { sed -n 's/^  "status": "\(.*\)",$/\1/p' "$1"; }
+jset() { sed -i.bak "s/^  \"$2\": .*,\$/  \"$2\": $3,/" "$1" && rm "$1.bak"; }
+setst() { jset "$1" status "\"$2\""; }
+
+R=$("$HORCH" init "guard test"); D=$HORCH_STATE/runs/$R
+
+# deps
+"$HORCH" add a "x" >/dev/null; "$HORCH" add b --deps a "y" >/dev/null
+[ "$(status $D/tasks/b.json)" = pending ] && ok "deps: dependent task waits" || ng "deps pending"
+"$HORCH" done --run "$R" --task a --outcome succeeded "x" >/dev/null 2>&1
+[ "$(status $D/tasks/b.json)" = ready ] && ok "deps: done promotes dependents" || ng "deps promote"
+
+# active limit
+for i in 1 2 3 4 5; do "$HORCH" add w$i "x" >/dev/null; done
+for i in 1 2 3 4; do setst $D/tasks/w$i.json running; done
+out=$("$HORCH" start w5 --repo /tmp 2>&1) && ng "limit" || { [[ $out == *"limit 4"* ]] && ok "limit: fifth start refused" || ng "limit: $out"; }
+
+# breaker
+jset "$D/tasks/b.json" failures 3; setst "$D/tasks/b.json" failed
+out=$("$HORCH" start b --repo /tmp 2>&1) && ng "breaker" || { [[ $out == *"failed 3 times"* ]] && ok "breaker: third failure blocks start" || ng "breaker: $out"; }
+
+# depth limit, and the parent is restored
+out=$(HORCH_MAX_DEPTH=0 HERDR_PANE_ID=test:p2 "$HORCH" init --parent "$R" --task w1 "sub" 2>&1) && ng "depth" || \
+  { [[ $out == *"depth 1 exceeds"* ]] && ok "depth: over the limit refused" || ng "depth: $out"; }
+[ "$(status $D/tasks/w1.json)" = running ] && ok "depth: parent task restored" || ng "depth undo"
+
+# sub-lead
+C=$(HERDR_PANE_ID=test:p2 "$HORCH" init --parent "$R" --task w1 "sub"); CD=$HORCH_STATE/runs/$C
+[ "$(status $D/tasks/w1.json)" = managing ] && ok "sub-lead: parent task managing" || ng "managing"
+HERDR_PANE_ID=test:p2 "$HORCH" add s1 "y" >/dev/null; setst $CD/tasks/s1.json running
+out=$("$HORCH" done --run "$R" --task w1 --outcome succeeded "x" 2>&1) && ng "gate" || \
+  { [[ $out == *"sub-tasks still open: s1"* ]] && ok "sub-lead: done refused while sub-tasks open" || ng "gate: $out"; }
+
+# stalled sub-lead is reported once
+setst $CD/tasks/s1.json completed
+before=$(ls $D/mail/new | wc -l)
+"$HORCH" _status "" test:p2 idle
+after=$(ls $D/mail/new | wc -l)
+[ $((after - before)) = 1 ] && grep -q "idle without reporting" $D/mail/new/*escalation* && ok "stall: lead told" || ng "stall ($before -> $after)"
+"$HORCH" _status "" test:p2 idle
+[ $(ls $D/mail/new | wc -l) -eq $after ] && ok "stall: only once" || ng "stall repeated"
+
+# shrink
+"$HORCH" done --run "$R" --task w1 --outcome succeeded "x" >/dev/null 2>&1 && ok "sub-lead: done once sub-run settles" || ng "gate open"
+grep -q '"closed": true' $CD/run.json && ok "shrink: sub-run closed" || ng "closed"
+
+# mailbox
+n=$(ls $D/mail/new | wc -l); "$HORCH" check --run "$R" >/dev/null
+[ $(ls $D/mail/new | wc -l) -eq 0 ] && [ $(ls $D/mail/cur | wc -l) -ge $n ] && ok "check: moves mail to cur" || ng "check"
+
+# cancel
+R2=$(HERDR_PANE_ID=test:p3 "$HORCH" init "cancel test"); D2=$HORCH_STATE/runs/$R2
+"$HORCH" add --run "$R2" c1 "x" >/dev/null; "$HORCH" add --run "$R2" c2 --deps c1 "y" >/dev/null
+out=$("$HORCH" cancel --run "$R2" c1 2>&1)
+[ "$(status $D2/tasks/c1.json)" = cancelled ] && [[ $out == *"c1: cancelled (was ready; no agent)"* ]] && ok "cancel: ready task cancelled" || ng "cancel ready: $out"
+[ "$(status $D2/tasks/c2.json)" = pending ] && ok "cancel: dependents keep waiting" || ng "cancel deps"
+[[ $("$HORCH" cancel --run "$R2" c1 2>&1) == *"already cancelled"* ]] && ok "cancel: settled task left alone" || ng "cancel twice"
+out=$("$HORCH" start --run "$R2" c1 --repo /nonexistent 2>&1)
+[[ $out != *"only ready tasks start"* ]] && [ "$(status $D2/tasks/c1.json)" = ready ] && ok "cancel: task can start again" || ng "restart: $out"
+"$HORCH" add --run "$R2" c3 "z" >/dev/null; setst $D2/tasks/c3.json running
+"$HORCH" cancel --run "$R2" c3 >/dev/null
+out=$("$HORCH" done --run "$R2" --task c3 --outcome succeeded "x" 2>&1) && ng "cancel worker" || \
+  { [[ $out == *"cancelled by your lead"* ]] && ok "cancel: worker report refused" || ng "cancel worker: $out"; }
+"$HORCH" add --run "$R2" c4 "m" >/dev/null; setst $D2/tasks/c4.json running
+C2=$(HERDR_PANE_ID=test:p4 "$HORCH" init --parent "$R2" --task c4 "sub"); CD2=$HORCH_STATE/runs/$C2
+HERDR_PANE_ID=test:p4 "$HORCH" add k1 "y" >/dev/null; setst $CD2/tasks/k1.json running
+HERDR_PANE_ID=test:p4 "$HORCH" add k2 --deps k1 "y" >/dev/null
+"$HORCH" cancel --run "$R2" c4 >/dev/null
+[ "$(status $CD2/tasks/k1.json)" = cancelled ] && [ "$(status $CD2/tasks/k2.json)" = cancelled ] && grep -q '"closed": true' $CD2/run.json && \
+  ok "cancel: sub-run cancelled and closed" || ng "cancel cascade"
+
+rm -rf "$HORCH_STATE"
+exit $fail
