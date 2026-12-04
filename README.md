@@ -62,7 +62,7 @@ herdr plugin install agent-station/herdr-orchestration
 
 herdr runs `scripts/install.sh`. It downloads the release binary for your platform (macOS or Linux, arm64 or x86_64), checks its sha256, puts it in the plugin as `bin/horch`, and links `~/.local/bin/horch` unless that name is taken. With no matching release it builds with `cargo` if you have it.
 
-Install on every machine that runs a lead or workers. Workers are told the full path of horch on their machine, so they do not need it on PATH.
+Install on every machine that runs a lead or workers. For remote workers, the lead checks PATH over ssh in the worker machine's login shell. The preamble uses `horch` if the shell resolves it to the plugin binary. Otherwise, it gives the plugin binary's full path.
 
 Requirements: herdr 0.9.5 or later. For workers on other machines: ssh without prompts in both directions, and each machine's herdr machine label, ssh alias and short hostname must agree (or set `HORCH_HOST`).
 
