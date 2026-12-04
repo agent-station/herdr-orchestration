@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 description = "Lead/worker orchestration for coding agents on herdr"
-repository = "https://github.com/agent-station/horch"
+repository = "https://github.com/agent-station/herdr-orchestration"
 publish = false
 
 [dependencies]
