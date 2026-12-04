@@ -106,6 +106,8 @@ Task status: `pending → ready → running ⇄ waiting → completed | failed |
 
 If replies are queued when a worker runs `done`, horch prints them in the command output and refuses the report. The worker acts on the replies and runs `done` again. The lead can send replies until the task settles.
 
+`read` shows recent history when available. If Herdr cannot read that history, for example when the worker is at a startup dialog, horch labels the output and shows the visible screen.
+
 `cancel` interrupts the worker, tells it the task is cancelled, drops replies queued for it, and cancels any sub-run it leads. A cancelled task is not a failure and can be started again. Its worktree stays for inspection.
 
 `clean` removes worktrees and branches of finished tasks. It refuses when that would lose uncommitted work or commits that are on no remote and no other branch (`--force` to discard), and it stops processes still running in the removed worktree, such as background commands an interrupted agent left behind.

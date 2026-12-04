@@ -175,6 +175,28 @@ HERDR_PANE_ID=test:p4 "$HORCH" add k2 --deps k1 "y" >/dev/null
 [ "$(status $CD2/tasks/k1.json)" = cancelled ] && [ "$(status $CD2/tasks/k2.json)" = cancelled ] && grep -q '"closed": true' $CD2/run.json && \
   ok "cancel: sub-run cancelled and closed" || ng "cancel cascade"
 
+# A worker blocked at startup can show its screen without recent history.
+cat > "$HORCH_STATE/herdr-read" <<'SH'
+#!/bin/sh
+case "$*" in
+  'agent read w1-test --source recent-unwrapped --lines 12') printf 'recent history\n' ;;
+  'agent read w1-test --source recent-unwrapped --lines 13') printf '\n  \n' ;;
+  'agent read w1-test --source recent-unwrapped --lines 60') echo agent_not_idle >&2; exit 1 ;;
+  'pane read test:worker --source visible') printf 'Do you trust this folder?\n' ;;
+  *) echo "unexpected herdr call: $*" >&2; exit 2 ;;
+esac
+SH
+chmod +x "$HORCH_STATE/herdr-read"
+out=$(HERDR_BIN_PATH="$HORCH_STATE/herdr-read" "$HORCH" read --run "$R" w1 12) &&
+  [[ $out == "recent history" ]] && ok "read: recent history by default" || ng "read history: $out"
+out=$(HERDR_BIN_PATH="$HORCH_STATE/herdr-read" "$HORCH" read --run "$R" w1 2>&1) &&
+  [[ $out == *"visible screen only"*"Do you trust this folder?"* && $out != *"agent_not_idle"* ]] &&
+  ok "read: visible screen when recent history fails" || ng "read fallback: $out"
+
+out=$(HERDR_BIN_PATH="$HORCH_STATE/herdr-read" "$HORCH" read --run "$R" w1 13) &&
+  [[ $out == *"visible screen only"*"Do you trust this folder?"* ]] &&
+  ok "read: visible screen when recent history is blank" || ng "read blank history: $out"
+
 # clean stops processes left in a removed worktree (external backend stub, so no herdr needed)
 W=$(mktemp -d); mkdir -p "$W/wt/sub" "$W/other"
 W=$(cd "$W" && pwd -P)

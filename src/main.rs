@@ -1708,14 +1708,27 @@ fn cmd_read(mut a: Args) {
             lines,
         ],
     );
-    print!(
-        "{}",
-        if r.stdout.is_empty() {
-            r.stderr
-        } else {
-            r.stdout
-        }
+    if r.ok() && !r.stdout.trim().is_empty() {
+        print!("{}", r.stdout);
+        return;
+    }
+    let visible = hx(
+        &at.machine,
+        &["pane", "read", &at.pane, "--source", "visible"],
     );
+    if !visible.ok() {
+        die(&format!(
+            "visible screen unavailable: {}{}",
+            visible.both().trim(),
+            if r.ok() {
+                String::new()
+            } else {
+                format!("\nrecent history unavailable: {}", r.both().trim())
+            }
+        ));
+    }
+    println!("[horch] Recent history unavailable, showing the visible screen only.");
+    print!("{}", visible.stdout);
 }
 
 /// Cancel tasks: stop their agents, drop queued messages, and cancel any sub-run they lead.
