@@ -29,4 +29,18 @@ Proof: output `installed from release v<version> (<target>)`, `$S/home/.local/bi
 ## Gotchas
 
 - The script replaces `bin/horch` of this checkout; rerun Launch afterwards so doctor passes.
-- `herdr plugin install` from GitHub and the release workflow are untested until the repository and a tagged release exist.
+
+## Driving the GitHub install on Linux
+
+Run from the repository root with a running Docker daemon. Each container has its own plugin registry and home directory.
+
+```sh
+for platform in linux/amd64 linux/arm64; do
+  docker run --rm --platform "$platform" -i debian:bookworm-slim sh -s \
+    < .claude/skills/verify/linux-install.sh || exit 1
+done
+docker run --rm --platform linux/arm64 -e HORCH_BUILD_FROM_SOURCE=1 -i rust:bookworm sh -s \
+  < .claude/skills/verify/linux-install.sh
+```
+
+The release check compares the installed binary with the published musl archive, verifies the archive's SHA-256 digest, and confirms a fresh install rejects an invalid digest. The forced source check compares the installed binary with Cargo's output. Both run `horch help` and invoke `_hook` with a sample event. Use the separate hook escalation journey to verify event delivery from a running herdr server.
