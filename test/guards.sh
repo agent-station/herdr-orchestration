@@ -57,6 +57,77 @@ grep -q '"closed": true' $CD/run.json && ok "shrink: sub-run closed" || ng "clos
 n=$(ls $D/mail/new | wc -l); "$HORCH" check --run "$R" >/dev/null
 [ $(ls $D/mail/new | wc -l) -eq 0 ] && [ $(ls $D/mail/cur | wc -l) -ge $n ] && ok "check: moves mail to cur" || ng "check"
 
+# Reporting reminder: stub Herdr input and status, while using real horch state.
+mkdir "$HORCH_STATE/bin"
+export NUDGE_LOG="$HORCH_STATE/prompts" NUDGE_STATUS=idle
+cat > "$HORCH_STATE/bin/herdr" <<'SH'
+#!/bin/sh
+case "$1 $2 $3" in
+  "agent get nudge-x") printf '{"result":{"agent":{"agent_status":"%s","agent":"codex"}}}\n' "$NUDGE_STATUS" ;;
+  "agent prompt nudge-x") [ "${NUDGE_FAIL:-0}" = 0 ] || exit 1; printf '%s\n' "$4" >> "$NUDGE_LOG" ;;
+  *) exit 1 ;;
+esac
+SH
+chmod +x "$HORCH_STATE/bin/herdr"
+old_herdr=${HERDR_BIN_PATH-}
+export HERDR_BIN_PATH="$HORCH_STATE/bin/herdr"
+RN=$(HERDR_PANE_ID=test:lead "$HORCH" init --nudge-worker "nudge guard")
+DN=$HORCH_STATE/runs/$RN
+cat > "$DN/tasks/nudge.json" <<'JSON'
+{
+  "id": "nudge",
+  "status": "running",
+  "deps": [],
+  "failures": 0,
+  "attempts": [{"n": 1, "agent": "nudge-x", "kind": "codex", "machine": "",
+                "pane": "test:worker", "branch": "horch/nudge-x", "started": "-"}],
+  "seen_working": false,
+  "blocked_notified": false
+}
+JSON
+"$HORCH" _status "" test:worker idle
+"$HORCH" _status "" test:worker working
+NUDGE_STATUS=working "$HORCH" _status "" test:worker idle
+[ ! -e "$NUDGE_LOG" ] && [ -z "$(ls "$DN/mail/new")" ] && ok "nudge: startup and stale idle ignored" || ng "nudge: unsafe input"
+"$HORCH" ask --run "$RN" --task nudge "need input" >/dev/null
+"$HORCH" _status "" test:worker idle
+[ ! -e "$NUDGE_LOG" ] && ok "nudge: waiting worker left alone" || ng "nudge: interrupted waiting worker"
+setst "$DN/tasks/nudge.json" running
+"$HORCH" _status "" test:worker working
+"$HORCH" _status "" test:worker idle
+"$HORCH" _status "" test:worker done
+if [ -f "$NUDGE_LOG" ] && [ "$(wc -l < "$NUDGE_LOG")" -eq 1 ] &&
+   grep -q "done --run $RN --task nudge" "$NUDGE_LOG" &&
+   [ -z "$(find "$DN/mail/new" -name '*escalation*' -print)" ]; then
+  ok "nudge: first reportless turn prompts once without escalating"
+else
+  ng "nudge: first turn"
+fi
+"$HORCH" _status "" test:worker working
+"$HORCH" _status "" test:worker idle
+"$HORCH" _status "" test:worker done
+if [ -f "$NUDGE_LOG" ] && [ "$(wc -l < "$NUDGE_LOG")" -eq 1 ] &&
+   [ "$(find "$DN/mail/new" -name '*escalation*' -print | wc -l)" -eq 1 ]; then
+  ok "nudge: second reportless turn escalates once"
+else
+  ng "nudge: second turn"
+fi
+jset "$DN/tasks/nudge.json" nudged false
+"$HORCH" _status "" test:worker working
+NUDGE_FAIL=1 "$HORCH" _status "" test:worker idle
+[ "$(find "$DN/mail/new" -name '*escalation*' -print | wc -l)" -eq 2 ] &&
+  ok "nudge: failed prompt escalates" || ng "nudge: failed prompt lost"
+jset "$DN/run.json" nudge_worker false
+"$HORCH" _status "" test:worker working
+"$HORCH" _status "" test:worker idle
+[ "$(wc -l < "$NUDGE_LOG")" -eq 1 ] && [ "$(find "$DN/mail/new" -name '*escalation*' -print | wc -l)" -eq 3 ] &&
+  ok "nudge: default still escalates immediately" || ng "nudge: opt-in ignored"
+if [ -n "$old_herdr" ]; then
+  export HERDR_BIN_PATH="$old_herdr"
+else
+  unset HERDR_BIN_PATH
+fi
+
 # cancel
 R2=$(HERDR_PANE_ID=test:p3 "$HORCH" init "cancel test"); D2=$HORCH_STATE/runs/$R2
 "$HORCH" add --run "$R2" c1 "x" >/dev/null; "$HORCH" add --run "$R2" c2 --deps c1 "y" >/dev/null
