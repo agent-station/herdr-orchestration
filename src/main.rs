@@ -714,6 +714,202 @@ struct Placed {
     base: Option<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum TrustChoice {
+    SelectYes,
+    Confirm,
+}
+
+fn repository_trust_dialog<'a>(
+    kind: &str,
+    path: &str,
+    screen: &'a str,
+) -> Option<(&'a str, TrustChoice)> {
+    let (heading, root_label) = match kind {
+        "claude" => (
+            "Accessing workspace:",
+            "This folder is part of the repository at:",
+        ),
+        "codex" => (
+            "Folder access",
+            "Note: You’re in a subdirectory of a Git project. Trusting will apply to the repository root:",
+        ),
+        _ => return None,
+    };
+    let lines: Vec<_> = screen
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let start = lines.iter().position(|line| *line == heading)?;
+    let [shown_path, body @ ..] = &lines[start + 1..] else {
+        return None;
+    };
+    if *shown_path != path || !Path::new(path).is_absolute() {
+        return None;
+    }
+    let root_index = body.iter().position(|line| *line == root_label)?;
+    let [root, tail @ ..] = &body[root_index + 1..] else {
+        return None;
+    };
+    if !Path::new(root).is_absolute() {
+        return None;
+    }
+
+    // Only prose can soft-wrap. Paths, menu options and their selection markers
+    // are compared as complete lines.
+    let choice = match kind {
+        "claude" => {
+            if body[..root_index].join(" ")
+                != concat!(
+                    "Quick safety check: Is this a project you created or one you trust? ",
+                    "(Like your own code, a well-known open source project, or work from your team). ",
+                    "If not, take a moment to review what's in this folder first. ",
+                    "Claude Code'll be able to read, edit, and execute files here. Security guide"
+                )
+            {
+                return None;
+            }
+            let [
+                notice @ ..,
+                first,
+                second,
+                "Enter to confirm · Esc to cancel",
+            ] = tail
+            else {
+                return None;
+            };
+            if notice.join(" ")
+                != "Saying yes trusts that whole repository, including anything added there later, and its settings can run commands."
+            {
+                return None;
+            }
+            match (*first, *second) {
+                ("❯ No, exit", "Yes, I trust this folder and its repository") => {
+                    TrustChoice::SelectYes
+                }
+                ("No, exit", "❯ Yes, I trust this folder and its repository") => {
+                    TrustChoice::Confirm
+                }
+                _ => return None,
+            }
+        }
+        "codex" => {
+            let [
+                notice @ ..,
+                "› 1. Trust and continue",
+                "2. Back to Agent Command Center",
+                "enter continue · esc back",
+            ] = tail
+            else {
+                return None;
+            };
+            if root_index != 0
+                || notice.join(" ")
+                    != concat!(
+                        "Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. ",
+                        "Folder settings can run code automatically, even without a model request. ",
+                        "Continue only if you trust these files. Your trust decision will be saved."
+                    )
+            {
+                return None;
+            }
+            TrustChoice::Confirm
+        }
+        _ => return None,
+    };
+    Some((root, choice))
+}
+
+/// Check the live agent in the pane returned by worktree creation.
+fn blocked_start_agent(
+    machine: &str,
+    pane: &str,
+    agent: &str,
+    kind: &str,
+    path: &str,
+) -> Option<serde_json::Value> {
+    let result = hx(machine, &["agent", "get", pane]);
+    let mut response: serde_json::Value = serde_json::from_str(&result.stdout).ok()?;
+    let live = response.get_mut("result")?.get_mut("agent")?.take();
+    (result.ok()
+        && live["pane_id"] == pane
+        && live["name"] == agent
+        && live["agent"] == kind
+        && live["foreground_cwd"] == path
+        && live["agent_status"] == "blocked"
+        && live["launch_pending"] == true)
+        .then_some(live)
+}
+
+fn accept_startup_trust(
+    machine: &str,
+    pane: &str,
+    agent: &str,
+    kind: &str,
+    path: &str,
+    repo: &str,
+) -> Option<()> {
+    let live = blocked_start_agent(machine, pane, agent, kind, path)?;
+    let read = || hx(machine, &["agent", "read", pane, "--source", "visible"]);
+    let screen = read();
+    if !screen.ok() {
+        return None;
+    }
+    let (root, mut choice) = repository_trust_dialog(kind, path, &screen.stdout)?;
+    // Resolve both paths on the worker machine. A linked worktree prompt can
+    // grant trust outside the new checkout, so verify its repository too.
+    if !sh(
+        machine,
+        r#"
+        shown=$(cd -P -- "$1" && pwd -P) || exit 1
+        expected=$(cd -P -- "${2/#\~/$HOME}" && pwd -P) || exit 1
+        [[ "$shown" == "$expected" ]]
+    "#,
+        &[root, repo],
+    )
+    .ok()
+    {
+        return None;
+    }
+
+    let send = |key| hx(machine, &["agent", "send-keys", pane, key]).ok();
+    let mut current = read();
+    if !current.ok()
+        || current.stdout != screen.stdout
+        || blocked_start_agent(machine, pane, agent, kind, path)? != live
+    {
+        return None;
+    }
+    if choice == TrustChoice::SelectYes {
+        if !send("down") {
+            return None;
+        }
+        // Read the redraw before confirming. A stale refusal or any changed
+        // dialog results in escalation, with no Enter sent.
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            current = read();
+            if !current.ok() {
+                return None;
+            }
+            let (current_root, current_choice) =
+                repository_trust_dialog(kind, path, &current.stdout)?;
+            if current_root != root {
+                return None;
+            }
+            choice = current_choice;
+            if choice == TrustChoice::Confirm {
+                break;
+            }
+        }
+    }
+    (choice == TrustChoice::Confirm
+        && blocked_start_agent(machine, pane, agent, kind, path)? == live
+        && send("enter"))
+    .then_some(())
+}
+
 /// Create a worktree on origin's default branch (or `base`) and start the agent in it.
 fn wt_new(
     machine: &str,
@@ -722,6 +918,7 @@ fn wt_new(
     kind: &str,
     agent: &str,
     base: Option<&str>,
+    trust_repo: bool,
 ) -> Result<Placed, String> {
     if !cfg().worktree_cmd.is_empty() {
         let mut args = vec!["new", repo, branch, "--agent", kind, "--name", agent];
@@ -825,6 +1022,27 @@ fn wt_new(
     );
     if !s.ok() && !s.both().contains("agent_not_ready") {
         return Err(format!("agent start failed: {}", s.both()));
+    }
+    if trust_repo
+        && !s.ok()
+        && matches!(kind, "claude" | "codex")
+        && accept_startup_trust(machine, &pane, agent, kind, &path, &repo).is_some()
+    {
+        println!("confirmed repository trust in {kind} startup for {path}");
+        hx(
+            machine,
+            &[
+                "agent",
+                "wait",
+                &pane,
+                "--until",
+                "idle",
+                "--until",
+                "done",
+                "--timeout",
+                "5000",
+            ],
+        );
     }
     Ok(Placed {
         pane,
@@ -1136,9 +1354,11 @@ fn cmd_start(mut a: Args) {
     let force = a.flag("--force");
     let branch = a.opt("--branch");
     let base = a.opt("--base");
+    let trust_repo =
+        a.flag("--trust-repo") || std::env::var("HORCH_TRUST_REPO").as_deref() == Ok("1");
     let Some(tid) = a.0.first().cloned() else {
         die(
-            "usage: horch start <task> --repo R [--agent codex|claude] [--machine M] [--branch B] [--base REF] [--force]",
+            "usage: horch start <task> --repo R [--agent codex|claude] [--machine M] [--branch B] [--base REF] [--trust-repo] [--force]",
         )
     };
     let d = RunDir::open(&run);
@@ -1176,7 +1396,15 @@ fn cmd_start(mut a: Args) {
         t.status = Status::Running; // claim before the slow part so two starts cannot race
         d.save(&t);
     }
-    let placed = match wt_new(&machine, &repo, &branch, &kind, &agent, base.as_deref()) {
+    let placed = match wt_new(
+        &machine,
+        &repo,
+        &branch,
+        &kind,
+        &agent,
+        base.as_deref(),
+        trust_repo,
+    ) {
         Ok(p) => p,
         Err(e) => {
             let _l = d.lock();
@@ -1898,11 +2126,11 @@ fn help() -> String {
 
 lead    init [--parent RUN --task T] <objective>
         add <id> [--deps a,b] (--spec-file F | <spec>)
-        start <id> --repo PATH [--agent codex|claude] [--machine M] [--branch B] [--base REF] [--force]
+        start <id> --repo PATH [--agent codex|claude] [--machine M] [--branch B] [--base REF] [--trust-repo] [--force]
         ls | tree | check | reply <id> <message> | read <id> [lines] | cancel (<id>... | --all) | clean [--force]
 worker  ask | escalate | done --outcome succeeded|failed     (all take --run R --task T <text>)
 
-env     HORCH_MAX_ACTIVE={}  HORCH_MAX_DEPTH={}  HORCH_WORKTREE_CMD  HORCH_REMOTE_ENV  HORCH_HOST  HORCH_STATE
+env     HORCH_MAX_ACTIVE={}  HORCH_MAX_DEPTH={}  HORCH_WORKTREE_CMD  HORCH_TRUST_REPO  HORCH_REMOTE_ENV  HORCH_HOST  HORCH_STATE
 ",
         cfg().max_active,
         cfg().max_depth
@@ -1940,5 +2168,50 @@ fn main() {
             print!("{}", help());
             exit(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::*;
+
+    const CLAUDE: &str = include_str!("../test/fixtures/claude-repository-trust.txt");
+    const CODEX: &str = include_str!("../test/fixtures/codex-repository-trust.txt");
+
+    #[test]
+    fn matches_captured_dialogs_and_selection() {
+        assert_eq!(
+            repository_trust_dialog("claude", "/worktrees/task", CLAUDE),
+            Some(("/repo", TrustChoice::SelectYes))
+        );
+        let selected = CLAUDE.replace(
+            "❯ No, exit\n   Yes, I trust this folder and its repository",
+            "  No, exit\n ❯ Yes, I trust this folder and its repository",
+        );
+        assert_eq!(
+            repository_trust_dialog("claude", "/worktrees/task", &selected),
+            Some(("/repo", TrustChoice::Confirm))
+        );
+        assert_eq!(
+            repository_trust_dialog("codex", "/worktrees/task", CODEX),
+            Some(("/repo", TrustChoice::Confirm))
+        );
+    }
+
+    #[test]
+    fn rejects_other_kinds_paths_and_dialogs() {
+        for (kind, screen) in [("claude", CLAUDE), ("codex", CODEX)] {
+            assert!(repository_trust_dialog("other", "/worktrees/task", screen).is_none());
+            assert!(repository_trust_dialog(kind, "/worktrees", screen).is_none());
+            assert!(repository_trust_dialog(kind, "/worktrees/task/child", screen).is_none());
+            let additional_dialog = format!("{screen}\n Run this command?\n 1. Yes");
+            assert!(repository_trust_dialog(kind, "/worktrees/task", &additional_dialog).is_none());
+            let wrong_worktree = screen.replace("/worktrees/task", "/worktrees/task-other");
+            assert!(repository_trust_dialog(kind, "/worktrees/task", &wrong_worktree).is_none());
+            let changed_dialog = screen.replace("can run", "might run");
+            assert!(repository_trust_dialog(kind, "/worktrees/task", &changed_dialog).is_none());
+        }
+        let decline = CODEX.replace("› 1.", "  1.").replace("  2.", "› 2.");
+        assert!(repository_trust_dialog("codex", "/worktrees/task", &decline).is_none());
     }
 }
