@@ -636,6 +636,23 @@ fn horch_on(machine: &str) -> String {
         .unwrap_or_else(|| "horch".into())
 }
 
+/// Use the short command only if the remote login shell resolves it to the plugin binary.
+fn invoke_on(machine: &str) -> String {
+    let path = horch_on(machine);
+    if path == "horch" {
+        return path;
+    }
+    let path = quote(&path);
+    let probe = format!(
+        r#"resolved=$(command -v horch) && [ -x "$resolved" ] && [ "$resolved" -ef {path} ]"#
+    );
+    let r = run(
+        ssh_cmd(machine, format!("exec \"$SHELL\" -lc {}", quote(&probe))),
+        None,
+    );
+    if r.ok() { "horch".into() } else { path }
+}
+
 /// Run itself as a subprocess (for commands that may be forwarded to another machine).
 fn self_cmd(args: &[&str]) -> Out {
     let mut c = Command::new(&cfg().me);
@@ -1422,9 +1439,13 @@ fn cmd_start(mut a: Args) {
         }
     };
     let spec = read_text(&d.spec_path(&tid));
-    if !machine.is_empty() {
+    let invoke = if machine.is_empty() {
+        invoke_here()
+    } else {
+        let invoke = invoke_on(&machine);
         register_remote(&machine, &run, &placed.pane);
-    }
+        invoke
+    };
     let (st, sent) = {
         let _l = d.lock();
         let mut t = d.task(&tid);
@@ -1451,16 +1472,7 @@ fn cmd_start(mut a: Args) {
         fs::create_dir_all(&od).unwrap_or_else(|e| die(&format!("mkdir: {e}")));
         fs::write(
             od.join("0-preamble.md"),
-            preamble(
-                &if machine.is_empty() {
-                    invoke_here()
-                } else {
-                    horch_on(&machine)
-                },
-                &run,
-                &tid,
-                &spec,
-            ),
+            preamble(&invoke, &run, &tid, &spec),
         )
         .unwrap_or_else(|e| die(&format!("write: {e}")));
         let st = agent_status(&machine, &agent);

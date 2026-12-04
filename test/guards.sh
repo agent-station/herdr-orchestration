@@ -180,5 +180,44 @@ else
 fi
 kill $p_out $p_in $p_stubborn 2>/dev/null; rm -rf "$W"
 
+# Remote preamble, with SSH, the login shell's PATH, and herdr stubbed.
+W=$(mktemp -d)
+export PREAMBLE_FIXTURE="$W"
+mkdir -p "$W/plugin root/bin" "$W/match" "$W/shadow"
+printf '#!/bin/sh\nexit 0\n' > "$W/plugin root/bin/horch"
+cp "$W/plugin root/bin/horch" "$W/shadow/horch"
+ln -s "$W/plugin root/bin/horch" "$W/match/horch"
+cat > "$W/ssh" <<'SH'
+#!/bin/sh
+case $6 in
+  *'bash -s --'*) cat >/dev/null ;;
+  *) SHELL="$PREAMBLE_FIXTURE/login" /bin/sh -c "$6" ;;
+esac
+SH
+cat > "$W/login" <<'SH'
+#!/bin/sh
+[ "$1" = -lc ] || exit 1
+PATH="$PREAMBLE_PATH" exec /bin/sh -c "$2"
+SH
+cat > "$W/herdr" <<'SH'
+#!/bin/sh
+if [ "$3 $4" = 'plugin list' ]; then
+  printf '{"result":{"plugins":[{"plugin_id":"agent-station.horch","plugin_root":"%s/plugin root"}]}}\n' "$PREAMBLE_FIXTURE"
+fi
+SH
+printf '#!/bin/sh\necho "pane: test:remote"\n' > "$W/wtcmd"
+chmod +x "$W/ssh" "$W/login" "$W/herdr" "$W/wtcmd" "$W/plugin root/bin/horch" "$W/shadow/horch"
+R3=$(HERDR_PANE_ID=test:p5 "$HORCH" init "remote preamble test")
+remote_preamble() {
+  "$HORCH" add --run "$R3" "$1" "x" >/dev/null &&
+    PATH="$W:$PATH" PREAMBLE_PATH="$2" HERDR_BIN_PATH="$W/herdr" HORCH_WORKTREE_CMD="$W/wtcmd" \
+    "$HORCH" start --run "$R3" "$1" --repo /fixture --machine fixture >/dev/null &&
+    grep -Fq "$3 ask --run $R3 --task $1" "$HORCH_STATE/runs/$R3/outbox/$1/0-preamble.md"
+}
+remote_preamble match "$W/match" '  horch' && ok "remote preamble: PATH symlink matches" || ng "remote preamble match"
+remote_preamble shadow "$W/shadow:$W/match" "  '$W/plugin root/bin/horch'" && ok "remote preamble: first PATH entry shadows plugin" || ng "remote preamble shadow"
+remote_preamble missing "$W/missing" "  '$W/plugin root/bin/horch'" && ok "remote preamble: missing on PATH falls back" || ng "remote preamble missing"
+rm -rf "$W"
+
 rm -rf "$HORCH_STATE"
 exit $fail
