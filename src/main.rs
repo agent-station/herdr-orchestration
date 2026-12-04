@@ -9,6 +9,8 @@
 //!   runs/<run>/outbox/<id>/        messages for a worker, delivered when it is idle
 //!   remote/{runs,panes}/           on a worker machine: which machine leads this run/pane
 
+mod composer;
+
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fs::{self, File};
 use std::hash::{BuildHasher, Hasher};
@@ -16,9 +18,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio, exit};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BREAKER: u32 = 3;
+const CANCEL_NOTICE: &str = "[horch] Your lead cancelled this task. Stop working on it, stop any background commands you started, and do not run horch commands for it.";
 const PLUGIN_ID: &str = "agent-station.horch";
 
 // ---------- configuration ----------
@@ -502,8 +505,52 @@ fn ready_for_input(st: &str) -> bool {
     st == "idle" || st == "done"
 }
 
-fn prompt(machine: &str, target: &str, text: &str) -> bool {
-    hx(machine, &["agent", "prompt", target, text]).ok()
+#[derive(PartialEq, Eq)]
+enum Delivery {
+    Sent,
+    Held,
+    Failed,
+}
+
+fn empty_composer(machine: &str, target: &str, kind: &str) -> bool {
+    let screen = hx(
+        machine,
+        &[
+            "agent", "read", target, "--source", "visible", "--format", "ansi",
+        ],
+    );
+    screen.ok() && composer::empty(kind, &screen.stdout)
+}
+
+/// The bounded retry handles a draft cleared without a status event. The caller keeps
+/// its queued delivery for the next idle event if the pane stays unavailable.
+fn prompt(machine: &str, target: &str, text: &str, allow_working_claude: bool) -> Delivery {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let (status, kind) = agent_info(machine, target);
+        let (Some(status), Some(kind)) = (status, kind) else {
+            return Delivery::Held;
+        };
+        if !ready_for_input(&status)
+            && !(allow_working_claude && kind == "claude" && status == "working")
+        {
+            return Delivery::Held;
+        }
+        if !matches!(kind.as_str(), "claude" | "codex") {
+            return Delivery::Held;
+        }
+        if empty_composer(machine, target, &kind) {
+            return if hx(machine, &["agent", "prompt", target, text]).ok() {
+                Delivery::Sent
+            } else {
+                Delivery::Failed
+            };
+        }
+        if Instant::now() >= deadline {
+            return Delivery::Held;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 fn quote(s: &str) -> String {
@@ -1125,31 +1172,23 @@ fn wake_lead(d: &RunDir) {
     if fs::read_to_string(&mark).is_ok_and(|s| s.as_str() >= last.as_str()) {
         return;
     }
-    // Enter on an approval dialog would answer it. The hook retries when the dialog clears.
-    // A Codex lead treats input during a turn as steering, so wake it only when idle.
-    let (st, kind) = agent_info(&meta.lead_machine, &meta.lead_pane);
-    let st = st.unwrap_or_default();
-    if st == "blocked" || (kind.as_deref() != Some("claude") && !ready_for_input(&st)) {
-        return;
-    }
     let text = format!(
         "[horch] {} new message(s). Run `{} check --run {}` (ignore if already read).",
         new.len(),
         invoke_here(),
         meta.id
     );
-    if prompt(&meta.lead_machine, &meta.lead_pane, &text) {
+    if prompt(&meta.lead_machine, &meta.lead_pane, &text, true) == Delivery::Sent {
         let _ = fs::write(&mark, last);
     }
 }
 
 /// Send everything queued for a worker in one prompt. Call only when the worker is idle.
-fn deliver_outbox(d: &RunDir, t: &Task, header: bool) -> bool {
+fn deliver_outbox(d: &RunDir, t: &Task, header: bool) -> Option<Delivery> {
     let od = d.outbox(&t.id);
     let files = ls(&od);
-    let (Some(first), Some(a)) = (files.first(), t.attempts.last()) else {
-        return false;
-    };
+    let first = files.first()?;
+    let a = t.attempts.last()?;
     let mut body = files
         .iter()
         .map(|f| read_text(&od.join(f)))
@@ -1158,13 +1197,13 @@ fn deliver_outbox(d: &RunDir, t: &Task, header: bool) -> bool {
     if header && !first.starts_with("0-preamble") {
         body = format!("[horch] Message from your lead:\n\n{body}");
     }
-    if !prompt(&a.machine, &a.agent, &body) {
-        return false;
+    let delivery = prompt(&a.machine, &a.agent, &body, false);
+    if delivery == Delivery::Sent {
+        for f in &files {
+            let _ = fs::remove_file(od.join(f));
+        }
     }
-    for f in &files {
-        let _ = fs::remove_file(od.join(f));
-    }
-    true
+    Some(delivery)
 }
 
 // ---------- worker preamble ----------
@@ -1400,6 +1439,9 @@ fn cmd_start(mut a: Args) {
                 cfg().max_active
             ));
         }
+        if t.status == Status::Cancelled {
+            let _ = fs::remove_dir_all(d.outbox(&tid));
+        }
         t.status = Status::Running; // claim before the slow part so two starts cannot race
         d.save(&t);
     }
@@ -1464,7 +1506,7 @@ fn cmd_start(mut a: Args) {
         )
         .unwrap_or_else(|e| die(&format!("write: {e}")));
         let st = agent_status(&machine, &agent);
-        let sent = ready_for_input(&st) && deliver_outbox(&d, &t, false);
+        let sent = ready_for_input(&st) && deliver_outbox(&d, &t, false) == Some(Delivery::Sent);
         let mut t = d.task(&tid);
         if st == "blocked" && !t.blocked_notified {
             // The hook may have missed it before the attempt existed.
@@ -1652,10 +1694,10 @@ fn cmd_reply(mut a: Args) {
     if ready_for_input(&st) {
         println!(
             "{}",
-            if deliver_outbox(&d, &t, true) {
-                "delivered"
-            } else {
-                "delivery failed; kept in outbox"
+            match deliver_outbox(&d, &t, true) {
+                Some(Delivery::Sent) => "delivered",
+                Some(Delivery::Held) => "worker input unavailable; kept in outbox",
+                _ => "delivery failed; kept in outbox",
             }
         );
     } else {
@@ -1731,7 +1773,13 @@ fn cmd_cancel(mut a: Args) {
                 last.outcome = Some("cancelled".into());
             }
             d.save(&t);
-            let _ = fs::remove_dir_all(d.outbox(&tid));
+            let od = d.outbox(&tid);
+            let _ = fs::remove_dir_all(&od);
+            if was.active() && t.attempts.last().is_some() {
+                fs::create_dir_all(&od)
+                    .and_then(|_| fs::write(od.join("cancel.md"), CANCEL_NOTICE))
+                    .unwrap_or_else(|e| die(&format!("queue cancellation notice: {e}")));
+            }
             (was, t.attempts.last().cloned(), t.child.clone())
         };
         if let Some((host, crun)) = child.as_deref().and_then(|c| c.split_once(':')) {
@@ -1749,7 +1797,7 @@ fn cmd_cancel(mut a: Args) {
             }
         }
         let stopped = match &at {
-            Some(at) if was.active() => stop_agent(&at.machine, &at.agent),
+            Some(at) if was.active() => stop_agent(&d, &tid, at),
             _ => "no agent".into(),
         };
         println!("{tid}: cancelled (was {}; {stopped})", was.as_str());
@@ -1762,14 +1810,19 @@ fn cmd_cancel(mut a: Args) {
 }
 
 /// Interrupt the agent's turn and, once it is idle, tell it the task is cancelled.
-fn stop_agent(machine: &str, agent: &str) -> String {
-    let st = agent_status(machine, agent);
-    if st == "unknown" {
-        return "agent not found".into();
-    }
-    if !ready_for_input(&st) {
-        // Esc interrupts a turn in Claude Code and Codex, and declines a pending dialog.
-        hx(machine, &["agent", "send-keys", agent, "esc"]);
+fn stop_agent(d: &RunDir, tid: &str, at: &Attempt) -> String {
+    let (machine, agent) = (at.machine.as_str(), at.agent.as_str());
+    let interrupted = {
+        let _l = d.lock();
+        if !pending_cancel(d, &d.task(tid), at) {
+            return "cancellation notice no longer queued".into();
+        }
+        let (status, kind) = agent_info(machine, agent);
+        status.as_deref() == Some("working")
+            && kind.is_some_and(|kind| empty_composer(machine, agent, &kind))
+            && hx(machine, &["agent", "send-keys", agent, "esc"]).ok()
+    };
+    if interrupted {
         hx(
             machine,
             &[
@@ -1785,18 +1838,23 @@ fn stop_agent(machine: &str, agent: &str) -> String {
             ],
         );
     }
-    let st = agent_status(machine, agent);
-    if ready_for_input(&st)
-        && prompt(
-            machine,
-            agent,
-            "[horch] Your lead cancelled this task. Stop working on it, stop any background commands you started, and do not run horch commands for it.",
-        )
-    {
-        "agent stopped and told".into()
-    } else {
-        format!("agent is {st}; check it with horch read")
+    let _l = d.lock();
+    let t = d.task(tid);
+    if !pending_cancel(d, &t, at) {
+        return "cancellation notice no longer queued".into();
     }
+    match deliver_outbox(d, &t, false) {
+        Some(Delivery::Sent) => "agent stopped and told".into(),
+        _ => "cancellation notice queued; check the pane with horch read".into(),
+    }
+}
+
+fn pending_cancel(d: &RunDir, t: &Task, at: &Attempt) -> bool {
+    t.status == Status::Cancelled
+        && t.attempts
+            .last()
+            .is_some_and(|last| last.n == at.n && last.cleaned.is_none())
+        && d.outbox(&t.id).join("cancel.md").is_file()
 }
 
 /// Remove worktrees of settled tasks. Refuses where work would be lost unless --force.
@@ -1998,7 +2056,7 @@ fn stalled_lead(d: &RunDir, meta: &mut Run) {
 }
 
 /// Remind a worker once per attempt. The caller has checked that its pane is idle.
-fn nudge_worker(run: &str, task: &str, at: &Attempt) -> bool {
+fn nudge_worker(run: &str, task: &str, at: &Attempt) -> Delivery {
     let bin = quote(&if at.machine.is_empty() {
         invoke_here()
     } else {
@@ -2008,29 +2066,41 @@ fn nudge_worker(run: &str, task: &str, at: &Attempt) -> bool {
     let msg = format!(
         "[horch] Your turn ended without reporting. If finished, run `{bin} done {args} --outcome succeeded \"<summary>\"` (use failed if appropriate). If you need the lead's input, run `{bin} ask {args} \"<question>\"`."
     );
-    prompt(&at.machine, &at.agent, &msg)
+    prompt(&at.machine, &at.agent, &msg, false)
 }
 
 /// The agent in (machine, pane) changed to `st`. `machine` is the label as seen from here, "" for local.
 fn handle_status(machine: &str, pane: &str, st: &str) {
     for run in ls(&cfg().runs) {
         let d = RunDir(cfg().runs.join(&run));
-        let Some(mut meta) = rj::<Run>(&d.0.join("run.json")) else {
-            continue;
-        };
-        if meta.closed {
+        let metadata = d.0.join("run.json");
+        if !metadata.is_file() {
             continue;
         }
         let _l = d.lock();
-        if machine == meta.lead_machine && meta.lead_pane == pane && ready_for_input(st) {
-            wake_lead(&d); // a wake that was held while the lead was blocked
+        let Some(mut meta) = rj::<Run>(&metadata) else {
+            continue;
+        };
+        if !meta.closed
+            && machine == meta.lead_machine
+            && meta.lead_pane == pane
+            && ready_for_input(st)
+        {
+            wake_lead(&d);
             stalled_lead(&d, &mut meta);
         }
         for mut t in d.tasks() {
             let Some(at) = t.attempts.last() else {
                 continue;
             };
-            if at.machine != machine || at.pane != pane || !t.status.active() {
+            if at.machine != machine || at.pane != pane {
+                continue;
+            }
+            if ready_for_input(st) && pending_cancel(&d, &t, at) {
+                deliver_outbox(&d, &t, false);
+                continue;
+            }
+            if meta.closed || !t.status.active() {
                 continue;
             }
             match st {
@@ -2042,7 +2112,10 @@ fn handle_status(machine: &str, pane: &str, st: &str) {
                     }
                 }
                 "idle" | "done" => {
-                    if deliver_outbox(&d, &t, true) {
+                    if matches!(
+                        deliver_outbox(&d, &t, true),
+                        Some(Delivery::Sent | Delivery::Held)
+                    ) {
                         continue;
                     }
                     if t.status == Status::Running && t.seen_working {
@@ -2051,10 +2124,16 @@ fn handle_status(machine: &str, pane: &str, st: &str) {
                             continue;
                         }
                         t.seen_working = false;
-                        if meta.nudge_worker && !t.nudged && nudge_worker(&meta.id, &t.id, at) {
-                            t.nudged = true;
-                            d.save(&t);
-                            continue;
+                        if meta.nudge_worker && !t.nudged {
+                            match nudge_worker(&meta.id, &t.id, at) {
+                                Delivery::Held => continue,
+                                Delivery::Sent => {
+                                    t.nudged = true;
+                                    d.save(&t);
+                                    continue;
+                                }
+                                Delivery::Failed => {}
+                            }
                         }
                         d.save(&t);
                         let msg = format!(

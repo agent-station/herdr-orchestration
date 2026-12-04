@@ -39,9 +39,10 @@ lead (your pane)                         run R0
 
 - **Tasks** have dependencies. A task becomes ready when every task it depends on has completed.
 - **Workers** start in a fresh worktree branched from `origin/<default branch>` after a fetch. The first message a worker gets is a preamble with the exact commands for talking to its lead.
-- **Mail, not screen scraping.** Workers run `horch ask`, `horch escalate` or `horch done`. The message lands in the lead's mailbox and the lead gets the one-line wake-up above. Nobody polls.
-- **Wake-ups respect the agent.** Claude Code reads input typed during a turn after its current step, so a Claude lead is woken right away. Codex takes input during a turn as a change of direction, so horch waits until a Codex agent is idle. Nothing is typed into a pane that shows an approval dialog.
+- **Mail, not screen scraping.** Workers run `horch ask`, `horch escalate` or `horch done`. The message lands in the lead's mailbox and the lead gets the one-line wake-up above. There is no background poller.
+- **Wake-ups respect the agent.** Claude Code reads input typed during a turn after its current step, so a Claude lead is woken right away. Codex takes input during a turn as a change of direction, so horch waits until a Codex agent is idle. Before sending a wake-up, preamble, reply, reminder, or cancellation notice, horch reads the visible Claude Code or Codex input box. A draft, dialog, or unrecognized input box holds delivery.
 - **The hook watches every worker.** On herdr's `pane.agent_status_changed` event, horch delivers queued replies to workers that went idle, and tells the lead when a worker's turn ends without a report or stops at a dialog.
+- **Held delivery.** If an eligible pane has no empty input box, horch rechecks for up to two seconds. After that, the next idle or done status event retries delivery. Clearing a draft after the retry window may produce no event. Submitting a turn lets delivery resume when the turn settles, and `horch check` can read lead mail at any time. Herdr exposes the screen read and prompt submission as separate operations, so keystrokes that arrive between them can still race delivery.
 - **Trees.** A worker runs `horch init --parent <run> --task <task>` to lead a sub-run; its task shows as `managing`. It can report `done` only after its sub-run settles, and reporting closes the sub-run. By default each lead runs at most 4 workers at once and trees are at most 3 levels deep.
 - **Several machines.** `horch start --machine <host>` runs a worker on another herdr machine. Its commands and status changes reach the lead over ssh.
 
@@ -100,11 +101,11 @@ horch escalate --run R --task T "CI secret missing"
 horch done     --run R --task T --outcome succeeded "Did X. Found Y. Left Z. PR #12."
 ```
 
-Start a run with `horch init --nudge-worker "<objective>"` to try a one-time reminder per worker attempt. When a running worker ends a turn without reporting, horch checks that its pane is idle and prompts it to send `done` or `ask`. A subsequent reportless turn or a failed prompt escalates to the lead. Workers waiting after `ask`, approval dialogs, and sub-lead stalls follow their usual paths. The reminder is opt-in while we measure how often it recovers reports and how often an idle notification arrives before a turn is actually over.
+Start a run with `horch init --nudge-worker "<objective>"` to try a one-time reminder per worker attempt. When a running worker ends a turn without reporting, horch checks that its pane is idle and prompts it to send `done` or `ask`. An occupied input box defers the reminder. A subsequent reportless turn or a failed prompt escalates to the lead. Workers waiting after `ask`, approval dialogs, and sub-lead stalls follow their usual paths. The reminder is opt-in while we measure how often it recovers reports and how often an idle notification arrives before a turn is actually over.
 
 Task status: `pending → ready → running ⇄ waiting → completed | failed | cancelled`, and `managing` while a worker leads a sub-run. A task that failed 3 times needs `start --force`.
 
-`cancel` interrupts the worker, tells it the task is cancelled, drops replies queued for it, and cancels any sub-run it leads. A cancelled task is not a failure and can be started again. Its worktree stays for inspection.
+`cancel` drops queued replies and cancels any sub-run the worker leads. It interrupts a working agent only when its input box is empty. The cancellation notice waits for a clear input box. A cancelled task is not a failure and can be started again. Its worktree stays for inspection.
 
 `clean` removes worktrees and branches of finished tasks. It refuses when that would lose uncommitted work or commits that are on no remote and no other branch (`--force` to discard), and it stops processes still running in the removed worktree, such as background commands an interrupted agent left behind.
 
@@ -148,7 +149,7 @@ State lives on the lead's machine. A worker machine keeps only a note of which m
 - Workers talk only to their lead, not to each other.
 - Starting a task again reuses its branch name, so `clean` the old worktree first.
 - A sub-lead can merge its workers' branches directly only when they share its machine and repository; otherwise they push.
-- Agents other than Claude Code and Codex are accepted by `--agent` but untested.
+- Automatic pane delivery supports Claude Code and Codex. Other agents may start with `--agent`, and their messages stay queued because horch cannot verify their input boxes.
 
 ## Develop
 
@@ -156,7 +157,7 @@ State lives on the lead's machine. A worker machine keeps only a note of which m
 cargo build --release && test/guards.sh
 ```
 
-The guard tests run the binary without herdr or agents: dependencies, limits, the breaker, depth, sub-lead gating, stall detection, cancel and the mailbox. End-to-end checks with real agents are described for coding agents in `.claude/skills/verify/`.
+The guard tests run the binary without herdr or agents: dependencies, limits, the breaker, depth, sub-lead gating, stall detection, cancellation, the mailbox, and held delivery. `cargo test` checks the composer parser. End-to-end checks with real agents are described for coding agents in `.claude/skills/verify/`.
 
 ## License
 

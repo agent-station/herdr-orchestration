@@ -60,9 +60,12 @@ n=$(ls $D/mail/new | wc -l); "$HORCH" check --run "$R" >/dev/null
 # Reporting reminder: stub Herdr input and status, while using real horch state.
 mkdir "$HORCH_STATE/bin"
 export NUDGE_LOG="$HORCH_STATE/prompts" NUDGE_STATUS=idle
+export PROMPT_SCREEN="$HORCH_STATE/screen"
+printf '\033[48;5;8m \033[0m\n\033[48;5;8m› \033[2mAsk Codex to do anything\033[0m\n\033[48;5;8m \033[0m\n' > "$PROMPT_SCREEN"
 cat > "$HORCH_STATE/bin/herdr" <<'SH'
 #!/bin/sh
 case "$1 $2 $3" in
+  "pane read test:worker"|"agent read nudge-x") cat "$PROMPT_SCREEN" ;;
   "agent get nudge-x") printf '{"result":{"agent":{"agent_status":"%s","agent":"codex"}}}\n' "$NUDGE_STATUS" ;;
   "agent prompt nudge-x") [ "${NUDGE_FAIL:-0}" = 0 ] || exit 1; printf '%s\n' "$4" >> "$NUDGE_LOG" ;;
   *) exit 1 ;;
@@ -122,6 +125,45 @@ jset "$DN/run.json" nudge_worker false
 "$HORCH" _status "" test:worker idle
 [ "$(wc -l < "$NUDGE_LOG")" -eq 1 ] && [ "$(find "$DN/mail/new" -name '*escalation*' -print | wc -l)" -eq 3 ] &&
   ok "nudge: default still escalates immediately" || ng "nudge: opt-in ignored"
+# A draft identical to the placeholder is still a draft when it is not faint.
+cp "$PROMPT_SCREEN" "$PROMPT_SCREEN.empty"
+sed $'s/\x1b\[2m//' "$PROMPT_SCREEN.empty" > "$PROMPT_SCREEN.draft"
+cp "$PROMPT_SCREEN.draft" "$PROMPT_SCREEN"
+before=$(wc -l < "$NUDGE_LOG")
+"$HORCH" reply --run "$RN" nudge "draft guard" >/dev/null
+[ "$(wc -l < "$NUDGE_LOG")" -eq "$before" ] && [ -n "$(ls "$DN/outbox/nudge")" ] &&
+  ok "reply: draft holds delivery" || ng "reply: draft was submitted"
+cp "$PROMPT_SCREEN.empty" "$PROMPT_SCREEN"
+"$HORCH" _status "" test:worker idle
+[ "$(grep -c 'draft guard' "$NUDGE_LOG")" -eq 1 ] &&
+  [ -z "$(ls "$DN/outbox/nudge")" ] && ok "reply: idle event delivers held reply" || ng "reply: held delivery lost"
+
+# Holding a nudge keeps the reminder eligible without generating a stall report.
+cp "$PROMPT_SCREEN.draft" "$PROMPT_SCREEN"
+jset "$DN/run.json" nudge_worker true
+"$HORCH" _status "" test:worker working
+before=$(grep -c 'turn ended without reporting' "$NUDGE_LOG")
+mail_before=$(find "$DN/mail/new" -name '*escalation*' -print | wc -l)
+"$HORCH" _status "" test:worker idle
+[ "$(grep -c 'turn ended without reporting' "$NUDGE_LOG")" -eq "$before" ] &&
+  [ "$(find "$DN/mail/new" -name '*escalation*' -print | wc -l)" -eq "$mail_before" ] &&
+  ok "nudge: draft holds reminder" || ng "nudge: held reminder sent or escalated"
+cp "$PROMPT_SCREEN.empty" "$PROMPT_SCREEN"
+"$HORCH" _status "" test:worker done
+[ "$(grep -c 'turn ended without reporting' "$NUDGE_LOG")" -eq "$((before + 1))" ] &&
+  ok "nudge: idle event delivers held reminder" || ng "nudge: held reminder lost"
+
+# A cancel notice replaces the outbox and is delivered even after the run closes.
+cp "$PROMPT_SCREEN.draft" "$PROMPT_SCREEN"
+"$HORCH" cancel --run "$RN" --all >/dev/null
+[ -f "$DN/outbox/nudge/cancel.md" ] && ! grep -q 'Your lead cancelled' "$NUDGE_LOG" &&
+  ok "cancel: draft holds notice" || ng "cancel: notice submitted into draft"
+cp "$PROMPT_SCREEN.empty" "$PROMPT_SCREEN"
+"$HORCH" _status "" test:worker idle
+"$HORCH" _status "" test:worker done
+[ "$(grep -c 'Your lead cancelled' "$NUDGE_LOG")" -eq 1 ] && [ ! -e "$DN/outbox/nudge/cancel.md" ] &&
+  ok "cancel: idle event delivers held notice once" || ng "cancel: held notice lost or duplicated"
+
 if [ -n "$old_herdr" ]; then
   export HERDR_BIN_PATH="$old_herdr"
 else
