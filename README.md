@@ -50,7 +50,7 @@ The worker preamble, pointer wake-ups, settling a task on its report, and the th
 ## Before you start
 
 - **Workers run with your agent settings.** If your agent asks for approval before running commands, every worker will, and each dialog reaches the lead as an escalation. Decide how much autonomy workers get in your Claude Code or Codex config before starting a team.
-- **New repositories ask for trust.** Codex and Claude Code ask whether to trust a folder the first time they open it. The lead is told the worker is stuck on a dialog; accept it in the worker's pane once.
+- **New repositories ask for trust.** By default, horch escalates the startup dialog for a human to review. Use `horch start ... --repo PATH --trust-repo` to approve trust for that repository, or set `HORCH_TRUST_REPO=1` to opt in for every start in that environment. Trust is saved by the agent for the **whole repository**, including future changes, and its settings can run code automatically. Use this option only for a repository whose contents and settings you trust. Horch confirms only the recognized Claude Code or Codex startup dialog when it names the exact worktree created by the built-in backend and the displayed repository root resolves to `--repo` on the worker machine. All other dialogs still escalate.
 - **git must work without prompts** on every machine that creates worktrees. horch fetches before branching and stops with an error if it cannot.
 - **Setup is yours.** horch creates the worktree and starts the agent; it does not install dependencies. Use a herdr `worktree.created` plugin, or `HORCH_WORKTREE_CMD` (below).
 
@@ -82,7 +82,7 @@ Lead, from its herdr pane:
 horch init "Add login"                         # start a run led by this pane
 horch add api --spec-file api.md               # a task; ids match [a-z][a-z0-9_-]{0,27}
 horch add web --deps api "Wire the form to the new API; tests pass"
-horch start api --repo ~/src/app --agent codex # also --agent claude, --machine M, --branch B, --base REF
+horch start api --repo ~/src/app --agent codex # also --agent claude, --machine M, --branch B, --base REF, --trust-repo
 horch check                                    # read new mail
 horch reply web "Use option A"                 # answer a worker; delivered when it is idle
 horch ls                                       # this run
@@ -113,6 +113,7 @@ Task status: `pending → ready → running ⇄ waiting → completed | failed |
 | `HORCH_MAX_ACTIVE` | 4 | running, waiting or managing tasks per run |
 | `HORCH_MAX_DEPTH` | 3 | how deep sub-runs may nest |
 | `HORCH_WORKTREE_CMD` | built-in | external command that creates and removes worktrees |
+| `HORCH_TRUST_REPO` | off | set to `1` to opt in to startup repository trust with the built-in backend |
 | `HORCH_REMOTE_ENV` | | exports for commands run over ssh, e.g. `GH_CONFIG_DIR=~/.config/gh-work` |
 | `HORCH_HOST` | short hostname | this machine's name as other machines reach it |
 | `HORCH_STATE` | `~/.local/state/horch` | state directory |
