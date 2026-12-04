@@ -78,5 +78,36 @@ HERDR_PANE_ID=test:p4 "$HORCH" add k2 --deps k1 "y" >/dev/null
 [ "$(status $CD2/tasks/k1.json)" = cancelled ] && [ "$(status $CD2/tasks/k2.json)" = cancelled ] && grep -q '"closed": true' $CD2/run.json && \
   ok "cancel: sub-run cancelled and closed" || ng "cancel cascade"
 
+# clean stops processes left in a removed worktree (external backend stub, so no herdr needed)
+W=$(mktemp -d); mkdir -p "$W/wt/sub" "$W/other"
+W=$(cd "$W" && pwd -P)
+# Started outside this shell's job table, like an agent's background command.
+spawn() { (cd "$1" && exec sh -c "$2") >/dev/null 2>&1 & echo $!; }
+p_in=$(spawn "$W/wt/sub" 'exec sleep 300')
+p_stubborn=$(spawn "$W/wt" 'trap "" TERM; exec sleep 301')
+p_out=$(spawn "$W/other" 'exec sleep 302')
+sleep 1
+"$HORCH" add --run "$R2" s1 "x" >/dev/null
+cat > "$D2/tasks/s1.json" <<JSON
+{
+  "id": "s1",
+  "status": "completed",
+  "deps": [],
+  "failures": 0,
+  "attempts": [{"n": 1, "agent": "s1-x", "kind": "codex", "machine": "", "pane": "t:p9", "path": "$W/wt",
+                "repo": "/nonexistent", "branch": "horch/s1-x", "started": "-"}],
+  "seen_working": false
+}
+JSON
+printf '#!/bin/sh\necho "removed $2"\n' > "$W/wtcmd"; chmod +x "$W/wtcmd"
+out=$(HORCH_WORKTREE_CMD="$W/wtcmd" "$HORCH" clean --run "$R2" 2>&1)
+alive() { kill -0 "$1" 2>/dev/null; }
+if [[ $out == *"stopped 2 leftover"* ]] && ! alive $p_in && ! alive $p_stubborn && alive $p_out; then
+  ok "clean: stops processes left in the worktree, and only those"
+else
+  ng "clean sweep: $out in=$(alive $p_in && echo alive) stubborn=$(alive $p_stubborn && echo alive) out=$(alive $p_out || echo dead)"
+fi
+kill $p_out $p_in $p_stubborn 2>/dev/null; rm -rf "$W"
+
 rm -rf "$HORCH_STATE"
 exit $fail

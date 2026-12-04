@@ -16,4 +16,8 @@ jobs:
       - run: cargo clippy --release --locked -- -D warnings
       - run: cargo build --release --locked
       - run: test/guards.sh
-      - run: HORCH_BUILD_FROM_SOURCE=1 HOME=$(mktemp -d) sh scripts/install.sh && bin/horch help
+      - name: install script (source build, throwaway HOME)
+        run: |
+          h=$(mktemp -d)
+          env HOME="$h" RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" HORCH_BUILD_FROM_SOURCE=1 sh scripts/install.sh
+          bin/horch help >/dev/null && test "$(readlink "$h/.local/bin/horch")" = "$PWD/bin/horch"
