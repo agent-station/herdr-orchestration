@@ -104,6 +104,8 @@ Start a run with `horch init --nudge-worker "<objective>"` to try a one-time rem
 
 Task status: `pending → ready → running ⇄ waiting → completed | failed | cancelled`, and `managing` while a worker leads a sub-run. A task that failed 3 times needs `start --force`.
 
+If replies are queued when a worker runs `done`, horch prints them in the command output and refuses the report. The worker acts on the replies and runs `done` again. The lead can send replies until the task settles.
+
 `cancel` interrupts the worker, tells it the task is cancelled, drops replies queued for it, and cancels any sub-run it leads. A cancelled task is not a failure and can be started again. Its worktree stays for inspection.
 
 `clean` removes worktrees and branches of finished tasks. It refuses when that would lose uncommitted work or commits that are on no remote and no other branch (`--force` to discard), and it stops processes still running in the removed worktree, such as background commands an interrupted agent left behind.
@@ -136,7 +138,8 @@ $HORCH_WORKTREE_CMD [--machine M] rm <agent> [--force]
   tasks/<id>.json     status, deps, failures, attempts
   tasks/<id>.spec.md  what the worker was asked
   mail/new  mail/cur  the lead's mailbox
-  outbox/<id>/        replies waiting for a worker to go idle
+  outbox/<id>/        replies waiting for a worker
+  delivered/<id>/     replies surfaced in the worker’s done command
 ```
 
 State lives on the lead's machine. A worker machine keeps only a note of which machine leads each run.

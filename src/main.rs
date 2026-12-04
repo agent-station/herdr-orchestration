@@ -577,16 +577,23 @@ fn ssh_horch(host: &str, path: &str, args: &[String]) -> i32 {
     r.code
 }
 
-/// If this run lives on another machine, forward the command to it and exit.
-fn forward_if_remote(run: &str, argv: &[String]) {
+/// If this run lives on another machine, forward the command and return its exit code.
+fn run_if_remote(run: &str, argv: &[String]) -> Option<i32> {
     if run.is_empty() || cfg().runs.join(run).is_dir() {
-        return;
+        return None;
     }
     if let Ok(reg) = fs::read_to_string(cfg().remote.join("runs").join(run)) {
         let mut f = reg.split_whitespace();
         if let Some(host) = f.next() {
-            exit(ssh_horch(host, f.next().unwrap_or("horch"), argv));
+            return Some(ssh_horch(host, f.next().unwrap_or("horch"), argv));
         }
+    }
+    None
+}
+
+fn forward_if_remote(run: &str, argv: &[String]) {
+    if let Some(code) = run_if_remote(run, argv) {
+        exit(code);
     }
 }
 
@@ -1199,7 +1206,8 @@ Talk to your lead only with these commands. run={run} task={task}
   # You cannot make progress.
   {h} escalate --run {run} --task {task} "<what is blocking you>"
 
-  # Finished. Send exactly once. Three sentences: what you did, what you found, what is left.
+  # Finished. Three sentences: what you did, what you found, what is left.
+  # If done prints queued messages and refuses the report, act on them and run done again.
   # Include evidence (commits, PR, test results).
   {h} done --run {run} --task {task} --outcome succeeded "<summary>"
   {h} done --run {run} --task {task} --outcome failed "<why it could not be done>"
@@ -1640,12 +1648,15 @@ fn cmd_reply(mut a: Args) {
     let d = RunDir::open(&run);
     let _l = d.lock();
     let mut t = d.task(&tid);
+    if t.status.settled() {
+        die(&format!(
+            "task '{tid}' is {}; reply refused",
+            t.status.as_str()
+        ));
+    }
     let Some(at) = t.attempts.last().cloned() else {
         die(&format!("task '{tid}' was never started"))
     };
-    if t.status == Status::Cancelled {
-        die(&format!("task '{tid}' was cancelled"));
-    }
     if t.status == Status::Waiting {
         t.status = if t.child.is_some() {
             Status::Managing
@@ -1863,6 +1874,39 @@ impl WorkerMsg {
     }
 }
 
+/// Hand queued messages directly to the worker running done, under the run lock.
+fn reject_done_with_pending_replies(d: &RunDir, tid: &str) {
+    let outbox = d.outbox(tid);
+    let files = ls(&outbox);
+    if files.is_empty() {
+        return;
+    }
+    let delivered = d.0.join("delivered").join(tid);
+    fs::create_dir_all(&delivered).unwrap_or_else(|e| die(&format!("mkdir: {e}")));
+    let body = files
+        .iter()
+        .map(|f| read_text(&outbox.join(f)))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "[horch] Queued messages from your lead:\n\n{body}")
+        .and_then(|_| stdout.flush())
+        .unwrap_or_else(|e| die(&format!("print queued messages: {e}")));
+    for file in files {
+        fs::rename(outbox.join(&file), delivered.join(&file))
+            .unwrap_or_else(|e| die(&format!("archive queued message {file}: {e}")));
+    }
+    die("done refused. Act on the messages above, then run done again.");
+}
+
+fn close_child_runs(kids: &[RunDir]) {
+    for c in kids {
+        let mut m = c.meta();
+        m.closed = true;
+        c.save_meta(&m);
+    }
+}
+
 fn worker_msg(mut a: Args, kind: WorkerMsg) {
     let mut argv: Vec<String> = std::iter::once(kind.command().to_string())
         .chain(a.0.iter().cloned())
@@ -1887,8 +1931,8 @@ fn worker_msg(mut a: Args, kind: WorkerMsg) {
         (WorkerMsg::Done, _) => die("--outcome succeeded|failed"),
         _ => String::new(),
     };
-    if kind == WorkerMsg::Done {
-        // A sub-lead reports only after its sub-run settles; reporting closes the sub-run.
+    let kids = if kind == WorkerMsg::Done {
+        // A sub-lead reports only after its sub-run settles; an accepted report closes it.
         let kids = child_runs(&run, &tid);
         let busy: Vec<String> = kids
             .iter()
@@ -1902,14 +1946,17 @@ fn worker_msg(mut a: Args, kind: WorkerMsg) {
                 busy.join(",")
             ));
         }
-        for c in kids {
-            let mut m = c.meta();
-            m.closed = true;
-            c.save_meta(&m);
-        }
         argv.retain(|x| x != "--force");
+        kids
+    } else {
+        vec![]
+    };
+    if let Some(code) = run_if_remote(&run, &argv) {
+        if code == 0 {
+            close_child_runs(&kids);
+        }
+        exit(code);
     }
-    forward_if_remote(&run, &argv);
     let d = RunDir::open(&run);
     let _l = d.lock();
     let mut t = d.task(&tid);
@@ -1923,6 +1970,8 @@ fn worker_msg(mut a: Args, kind: WorkerMsg) {
         WorkerMsg::Ask => t.status = Status::Waiting,
         WorkerMsg::Escalate => {}
         WorkerMsg::Done => {
+            reject_done_with_pending_replies(&d, &tid);
+            close_child_runs(&kids);
             t.status = if outcome == "succeeded" {
                 Status::Completed
             } else {
