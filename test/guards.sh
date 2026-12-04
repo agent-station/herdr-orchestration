@@ -2,7 +2,7 @@
 # Guard tests for horch. Runs in an isolated HORCH_STATE without herdr or agents.
 set -u
 HORCH=${HORCH:-"$(cd "$(dirname "$0")/.." && pwd)/target/release/horch"}
-export HORCH_STATE=$(mktemp -d) HERDR_PANE_ID=test:p1
+export HORCH_STATE=$(mktemp -d) HERDR_PANE_ID=test:p1 HERDR_BIN_PATH=/usr/bin/false
 fail=0
 ok() { echo "PASS $1"; }
 ng() { echo "FAIL $1"; fail=1; }
@@ -49,9 +49,32 @@ after=$(ls $D/mail/new | wc -l)
 "$HORCH" _status "" test:p2 idle
 [ $(ls $D/mail/new | wc -l) -eq $after ] && ok "stall: only once" || ng "stall repeated"
 
+# A queued reply is surfaced before reporting done, including for sub-leads.
+jset "$D/tasks/w1.json" attempts '[{"n":1,"agent":"w1-test","kind":"codex","machine":"","pane":"test:worker","repo":"unused","branch":"test","started":"-"}]'
+out=$("$HORCH" reply --run "$R" w1 "first reply" && "$HORCH" reply --run "$R" w1 "second reply")
+[[ $out == *"queued until it is idle"* ]] && ok "outbox: reply queues for unavailable worker" || ng "outbox: $out"
+before=$(ls "$D/mail/new" | wc -l)
+if "$HORCH" done --run "$R" --task w1 --outcome failed "premature report" >"$D/worker-output" 2>"$D/worker-error"; then
+  ng "outbox: done accepted despite queued replies"
+elif [[ $(cat "$D/worker-output") == *"first reply"*"second reply"* ]] &&
+     grep -q 'run done again' "$D/worker-error" &&
+     [ "$(status "$D/tasks/w1.json")" = managing ] &&
+     grep -q '"closed": false' "$CD/run.json" &&
+     [ "$(ls "$D/mail/new" | wc -l)" -eq "$before" ] &&
+     [ -z "$(ls "$D/outbox/w1")" ] &&
+     grep -q 'first reply' "$D/delivered/w1/"*.md &&
+     grep -q 'second reply' "$D/delivered/w1/"*.md; then
+  ok "outbox: done surfaces and archives replies without changing task state"
+else
+  ng "outbox: queued replies were not handled"
+fi
+
 # shrink
 "$HORCH" done --run "$R" --task w1 --outcome succeeded "x" >/dev/null 2>&1 && ok "sub-lead: done once sub-run settles" || ng "gate open"
 grep -q '"closed": true' $CD/run.json && ok "shrink: sub-run closed" || ng "closed"
+
+out=$("$HORCH" reply --run "$R" w1 "late reply" 2>&1) && ng "outbox: reply accepted after done" || \
+  { [[ $out == *"is completed"* ]] && [ -z "$(ls "$D/outbox/w1")" ] && ok "outbox: late reply refused" || ng "outbox: $out"; }
 
 # mailbox
 n=$(ls $D/mail/new | wc -l); "$HORCH" check --run "$R" >/dev/null
@@ -138,7 +161,10 @@ out=$("$HORCH" cancel --run "$R2" c1 2>&1)
 out=$("$HORCH" start --run "$R2" c1 --repo /nonexistent 2>&1)
 [[ $out != *"only ready tasks start"* ]] && [ "$(status $D2/tasks/c1.json)" = ready ] && ok "cancel: task can start again" || ng "restart: $out"
 "$HORCH" add --run "$R2" c3 "z" >/dev/null; setst $D2/tasks/c3.json running
+mkdir -p "$D2/outbox/c3"
+printf 'cancelled reply\n' > "$D2/outbox/c3/1.md"
 "$HORCH" cancel --run "$R2" c3 >/dev/null
+[ ! -e "$D2/outbox/c3" ] && [ ! -e "$D2/delivered/c3" ] && ok "cancel: queued replies dropped" || ng "cancel outbox"
 out=$("$HORCH" done --run "$R2" --task c3 --outcome succeeded "x" 2>&1) && ng "cancel worker" || \
   { [[ $out == *"cancelled by your lead"* ]] && ok "cancel: worker report refused" || ng "cancel worker: $out"; }
 "$HORCH" add --run "$R2" c4 "m" >/dev/null; setst $D2/tasks/c4.json running
@@ -148,6 +174,28 @@ HERDR_PANE_ID=test:p4 "$HORCH" add k2 --deps k1 "y" >/dev/null
 "$HORCH" cancel --run "$R2" c4 >/dev/null
 [ "$(status $CD2/tasks/k1.json)" = cancelled ] && [ "$(status $CD2/tasks/k2.json)" = cancelled ] && grep -q '"closed": true' $CD2/run.json && \
   ok "cancel: sub-run cancelled and closed" || ng "cancel cascade"
+
+# A worker blocked at startup can show its screen without recent history.
+cat > "$HORCH_STATE/herdr-read" <<'SH'
+#!/bin/sh
+case "$*" in
+  'agent read w1-test --source recent-unwrapped --lines 12') printf 'recent history\n' ;;
+  'agent read w1-test --source recent-unwrapped --lines 13') printf '\n  \n' ;;
+  'agent read w1-test --source recent-unwrapped --lines 60') echo agent_not_idle >&2; exit 1 ;;
+  'pane read test:worker --source visible') printf 'Do you trust this folder?\n' ;;
+  *) echo "unexpected herdr call: $*" >&2; exit 2 ;;
+esac
+SH
+chmod +x "$HORCH_STATE/herdr-read"
+out=$(HERDR_BIN_PATH="$HORCH_STATE/herdr-read" "$HORCH" read --run "$R" w1 12) &&
+  [[ $out == "recent history" ]] && ok "read: recent history by default" || ng "read history: $out"
+out=$(HERDR_BIN_PATH="$HORCH_STATE/herdr-read" "$HORCH" read --run "$R" w1 2>&1) &&
+  [[ $out == *"visible screen only"*"Do you trust this folder?"* && $out != *"agent_not_idle"* ]] &&
+  ok "read: visible screen when recent history fails" || ng "read fallback: $out"
+
+out=$(HERDR_BIN_PATH="$HORCH_STATE/herdr-read" "$HORCH" read --run "$R" w1 13) &&
+  [[ $out == *"visible screen only"*"Do you trust this folder?"* ]] &&
+  ok "read: visible screen when recent history is blank" || ng "read blank history: $out"
 
 # clean stops processes left in a removed worktree (external backend stub, so no herdr needed)
 W=$(mktemp -d); mkdir -p "$W/wt/sub" "$W/other"
