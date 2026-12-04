@@ -1,6 +1,6 @@
 # Install as a herdr plugin
 
-`herdr plugin install agent-station/horch` runs `scripts/install.sh` ([[build]] in herdr-plugin.toml), which places `bin/horch`.
+`herdr plugin install agent-station/herdr-orchestration` runs `scripts/install.sh` ([[build]] in herdr-plugin.toml), which places `bin/horch`.
 
 ## Sub-features
 
@@ -12,7 +12,7 @@
 
 ## How to get to it (user POV)
 
-`herdr plugin install agent-station/horch`, or from a checkout `sh scripts/install.sh`.
+`herdr plugin install agent-station/herdr-orchestration`, or from a checkout `sh scripts/install.sh`.
 
 ## Driving it with the install script
 

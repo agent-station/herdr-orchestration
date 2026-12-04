@@ -11,7 +11,7 @@ case "$(uname -s)-$(uname -m)" in
   Linux-aarch64 | Linux-arm64) target=aarch64-unknown-linux-musl ;;
   *) target= ;;
 esac
-url=${HORCH_RELEASE_URL:-https://github.com/agent-station/horch/releases/download/v$version}
+url=${HORCH_RELEASE_URL:-https://github.com/agent-station/herdr-orchestration/releases/download/v$version}
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
 mkdir -p bin

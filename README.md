@@ -1,6 +1,6 @@
-# horch
+# herdr-orchestration
 
-Let one coding agent run a team of them. horch is lead/worker orchestration for coding agents on [herdr](https://herdr.dev).
+Let one coding agent run a team of them. Lead/worker orchestration for coding agents on [herdr](https://herdr.dev), driven by the `horch` command.
 
 You talk to one agent, the lead. It splits the work into tasks and starts a worker agent for each, every worker in its own git worktree. Workers send questions and reports back as mail. The lead is woken when mail arrives, answers, and moves on. A worker whose task turns out big can lead a team of its own, so the team grows into a tree and shrinks back as work settles.
 
@@ -11,7 +11,7 @@ horch is one binary installed as a herdr plugin. If you run herdr, you need noth
 ## Quick start
 
 ```sh
-herdr plugin install agent-station/horch
+herdr plugin install agent-station/herdr-orchestration
 ```
 
 Then, in a herdr pane, tell your agent what you want and that it should use horch:
@@ -57,7 +57,7 @@ The worker preamble, pointer wake-ups, settling a task on its report, and the th
 ## Install
 
 ```sh
-herdr plugin install agent-station/horch
+herdr plugin install agent-station/herdr-orchestration
 ```
 
 herdr runs `scripts/install.sh`. It downloads the release binary for your platform (macOS or Linux, arm64 or x86_64), checks its sha256, puts it in the plugin as `bin/horch`, and links `~/.local/bin/horch` unless that name is taken. With no matching release it builds with `cargo` if you have it.
@@ -69,7 +69,7 @@ Requirements: herdr 0.9.5 or later. For workers on other machines: ssh without p
 From a checkout:
 
 ```sh
-git clone https://github.com/agent-station/horch && cd horch
+git clone https://github.com/agent-station/herdr-orchestration && cd herdr-orchestration
 sh scripts/install.sh            # HORCH_BUILD_FROM_SOURCE=1 builds with cargo instead of downloading
 herdr plugin link "$PWD"
 ```
