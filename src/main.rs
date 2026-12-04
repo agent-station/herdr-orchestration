@@ -208,6 +208,8 @@ struct Run {
     #[serde(default)]
     stall_notified: bool,
     #[serde(default)]
+    nudge_worker: bool,
+    #[serde(default)]
     created: String,
 }
 
@@ -249,6 +251,8 @@ struct Task {
     attempts: Vec<Attempt>,
     #[serde(default)]
     seen_working: bool,
+    #[serde(default)]
+    nudged: bool,
     #[serde(default)]
     blocked_notified: bool,
     /// "host:run" of the sub-run this task leads.
@@ -1233,11 +1237,12 @@ impl Args {
 // ---------- lead commands ----------
 
 fn cmd_init(mut a: Args) {
+    let nudge_worker = a.flag("--nudge-worker");
     let prun = a.opt("--parent");
     let ptask = a.opt("--task");
     let objective = a.text();
     if objective.is_empty() {
-        die("usage: horch init [--parent RUN --task TASK] <objective>");
+        die("usage: horch init [--nudge-worker] [--parent RUN --task TASK] <objective>");
     }
     let pane = std::env::var("HERDR_PANE_ID")
         .ok()
@@ -1292,6 +1297,7 @@ fn cmd_init(mut a: Args) {
         parent,
         closed: false,
         stall_notified: false,
+        nudge_worker,
         created: now(),
     };
     RunDir(d).save_meta(&meta);
@@ -1337,6 +1343,7 @@ fn cmd_add(mut a: Args) {
             failures: 0,
             attempts: vec![],
             seen_working: false,
+            nudged: false,
             blocked_notified: false,
             child: None,
             created: now(),
@@ -1436,6 +1443,7 @@ fn cmd_start(mut a: Args) {
             ..Default::default()
         });
         t.seen_working = false;
+        t.nudged = false;
         d.save(&t);
         // The preamble goes through the outbox too. If the worker is stuck on a startup dialog,
         // the lead is told, and the hook delivers the preamble once the worker is idle.
@@ -1898,6 +1906,7 @@ fn worker_msg(mut a: Args, kind: WorkerMsg) {
             "task '{tid}' was cancelled by your lead. Stop working on it and do not send more horch commands for it."
         ));
     }
+    t.seen_working = false;
     match kind {
         WorkerMsg::Ask => t.status = Status::Waiting,
         WorkerMsg::Escalate => {}
@@ -1988,6 +1997,20 @@ fn stalled_lead(d: &RunDir, meta: &mut Run) {
     self_cmd(&["escalate", "--run", &p.run, "--task", &p.task, &msg]);
 }
 
+/// Remind a worker once per attempt. The caller has checked that its pane is idle.
+fn nudge_worker(run: &str, task: &str, at: &Attempt) -> bool {
+    let bin = quote(&if at.machine.is_empty() {
+        invoke_here()
+    } else {
+        horch_on(&at.machine)
+    });
+    let args = format!("--run {run} --task {task}");
+    let msg = format!(
+        "[horch] Your turn ended without reporting. If finished, run `{bin} done {args} --outcome succeeded \"<summary>\"` (use failed if appropriate). If you need the lead's input, run `{bin} ask {args} \"<question>\"`."
+    );
+    prompt(&at.machine, &at.agent, &msg)
+}
+
 /// The agent in (machine, pane) changed to `st`. `machine` is the label as seen from here, "" for local.
 fn handle_status(machine: &str, pane: &str, st: &str) {
     for run in ls(&cfg().runs) {
@@ -2023,7 +2046,16 @@ fn handle_status(machine: &str, pane: &str, st: &str) {
                         continue;
                     }
                     if t.status == Status::Running && t.seen_working {
+                        if meta.nudge_worker && !ready_for_input(&agent_status(machine, &at.agent))
+                        {
+                            continue;
+                        }
                         t.seen_working = false;
+                        if meta.nudge_worker && !t.nudged && nudge_worker(&meta.id, &t.id, at) {
+                            t.nudged = true;
+                            d.save(&t);
+                            continue;
+                        }
                         d.save(&t);
                         let msg = format!(
                             "Worker's turn ended without done or ask (status={st}). Last output:\n{}\n(full: {} read {})",
@@ -2124,7 +2156,7 @@ fn help() -> String {
     format!(
         "horch: lead/worker orchestration for coding agents on herdr
 
-lead    init [--parent RUN --task T] <objective>
+lead    init [--nudge-worker] [--parent RUN --task T] <objective>
         add <id> [--deps a,b] (--spec-file F | <spec>)
         start <id> --repo PATH [--agent codex|claude] [--machine M] [--branch B] [--base REF] [--trust-repo] [--force]
         ls | tree | check | reply <id> <message> | read <id> [lines] | cancel (<id>... | --all) | clean [--force]

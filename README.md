@@ -100,6 +100,8 @@ horch escalate --run R --task T "CI secret missing"
 horch done     --run R --task T --outcome succeeded "Did X. Found Y. Left Z. PR #12."
 ```
 
+Start a run with `horch init --nudge-worker "<objective>"` to try a one-time reminder per worker attempt. When a running worker ends a turn without reporting, horch checks that its pane is idle and prompts it to send `done` or `ask`. A subsequent reportless turn or a failed prompt escalates to the lead. Workers waiting after `ask`, approval dialogs, and sub-lead stalls follow their usual paths. The reminder is opt-in while we measure how often it recovers reports and how often an idle notification arrives before a turn is actually over.
+
 Task status: `pending → ready → running ⇄ waiting → completed | failed | cancelled`, and `managing` while a worker leads a sub-run. A task that failed 3 times needs `start --force`.
 
 `cancel` interrupts the worker, tells it the task is cancelled, drops replies queued for it, and cancels any sub-run it leads. A cancelled task is not a failure and can be started again. Its worktree stays for inspection.
